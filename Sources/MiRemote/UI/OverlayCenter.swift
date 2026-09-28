@@ -122,6 +122,7 @@ final class OverlayUIState: ObservableObject {
     @Published var pickerEntries: [WindowSwitcher.PickerEntry] = []
     @Published var pickerIndex = 0
     @Published var pickerCurrentAppOnly = false
+    @Published var pickerThumbnails: [CGWindowID: NSImage] = [:]
     @Published var frontAppName: String?
     @Published var menuIndex = 0
     @Published var menuConfirming = false
@@ -135,6 +136,7 @@ enum WindowPickerFlow {
     static func nextAfterMenu(currentAppOnly: Bool) -> Bool? {
         currentAppOnly ? nil : true
     }
+
 }
 
 // MARK: - 浮层中心
@@ -163,6 +165,7 @@ final class OverlayCenter {
     private var pickerEntries: [WindowSwitcher.PickerEntry] = []
     private var pickerIndex = 0
     private var pickerCurrentAppOnly = false
+    private let thumbnails = WindowThumbnailCache()
     // 系统功能菜单状态
     private var menuIndex = 0
     // App 轮盘状态（停留式，DESIGN §3.1b：TV 长按弹出后松手停留，3s 无操作自动关）
@@ -176,6 +179,8 @@ final class OverlayCenter {
     private var hudPanel: NSPanel?
     // 按键提示条（gamepad-ux B1：模式/浮层激活时屏底常驻）
     private var hintPanel: NSPanel?
+    /// profile 切换提示的自增令牌（见 noteProfileSwitch）。
+    private var profileHintToken = 0
     // 列表导航按住加速（gamepad-ux D3）：400ms 起连发，1.5s 后提速
     private var repeatKey: RemoteKey?
     private var repeatTimer: Timer?
@@ -375,6 +380,7 @@ final class OverlayCenter {
             if pickerEntries.indices.contains(pickerIndex) {
                 let target = pickerEntries[pickerIndex].window
                 close()
+                services?.keyMapper?.windowMRU.touch(target.windowID)
                 WindowSwitcher.activate(target)
             } else {
                 close()
@@ -480,9 +486,19 @@ final class OverlayCenter {
     }
 
     private func reloadPickerEntries() {
-        pickerEntries = WindowSwitcher.pickerEntries(currentAppOnly: pickerCurrentAppOnly,
-                                                     frontPid: frontApp?.processIdentifier)
-        pickerIndex = 0
+        services?.keyMapper?.windowMRU.pruneTo(
+            existing: Set(WindowSwitcher.allWindows().map(\.windowID)))
+        let picked = WindowSwitcher.pickerEntries(currentAppOnly: pickerCurrentAppOnly,
+                                                  frontPid: frontApp?.processIdentifier)
+        pickerEntries = picked.entries
+        pickerIndex = picked.selected
+        // 缩略图：先用缓存铺首帧，再异步抓新图逐张刷新
+        let ids = pickerEntries.map(\.window.windowID)
+        uiState.pickerThumbnails = thumbnails.images(for: ids)
+        thumbnails.capture(ids) { [weak self] id, image in
+            guard let self, self.active == .windowPicker else { return }
+            self.uiState.pickerThumbnails[id] = image
+        }
     }
 
     // MARK: 面板（持久 HostingView：视图树只建一次，之后全部走 sync() 状态驱动）
@@ -539,6 +555,31 @@ final class OverlayCenter {
         uiState.kind = nil
         p.orderFrontRegardless()
         withAnimation(Motion.overlay) { uiState.kind = active }
+    }
+
+    // MARK: per-app profile 切换提示（gamepad-ux ⑦：换布局要让用户知道）
+
+    /// 提示条自动收起时长；令牌防止快速连切 App 时旧定时器收掉新提示。
+    private static let profileHintMs = 2500
+
+    /// 前台 App 切换：该 App 若显式改写了基础态键义（如飞书 OK=⌘Enter 发送），
+    /// 闪一条提示条。基础态平时不常驻提示条，故到点自动收起。
+    /// 浮层打开或已在功能层时不打扰——那两种状态的提示条另有主人。
+    func noteProfileSwitch(_ bundleID: String?) {
+        guard active == nil, model?.activeLayer == 0 else { return }
+        profileHintToken &+= 1
+        let token = profileHintToken
+        guard let model, let bundleID else { hideHintBar(); return }
+        let hints = HintBarCatalog.hints(forBaseProfile: bundleID, config: model.config)
+        guard !hints.isEmpty else {
+            hideHintBar()   // 切到无专属绑定的 App：上一条提示不许残留
+            return
+        }
+        showHintBar(hints)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Self.profileHintMs)) { [weak self] in
+            guard let self, self.profileHintToken == token, self.active == nil else { return }
+            self.hideHintBar()
+        }
     }
 
     // MARK: App 控制模式 HUD（层 2；非捕获，仅提示）
@@ -688,6 +729,15 @@ enum HintBarCatalog {
         }
     }
 
+    /// 基础态的 per-app 覆盖提示：切到该 App 时闪一下，告诉用户这颗键在这里变了。
+    /// 只列 profile **显式声明**且基础态确实生效的槽位——当前引擎只放行 OK 的短按
+    /// （方向/返回在基础态恒为光标/删除，见 MappingEngine.overlayDeclared），
+    /// 所以这里只看 ok.tap；将来放行更多键时在此同步扩充，别让提示条许诺引擎不认的绑定。
+    static func hints(forBaseProfile bundleID: String, config: MappingConfig) -> [Hint] {
+        guard let action = config.profiles[bundleID]?["ok"]?.tap else { return [] }
+        return [Hint(keys: [.ok], text: ActionSummary.describe(action))]
+    }
+
     /// 层键表：该层每个键的绑定摘要（最多 5 条 + 退出提示），数据与 HUD 同源。
     static func hints(forLayer layer: Int, config: MappingConfig, profile: String) -> [Hint] {
         let order: [RemoteKey] = [.ok, .back, .up, .down, .left, .right, .volUp, .volDown, .menu, .home]
@@ -779,6 +829,7 @@ private struct OverlayRootView: View {
                     WindowPickerView(entries: state.pickerEntries,
                                      selected: state.pickerIndex,
                                      currentAppOnly: state.pickerCurrentAppOnly,
+                                     thumbnails: state.pickerThumbnails,
                                      frontAppName: state.frontAppName)
                 case .systemMenu:
                     SystemMenuView(selected: state.menuIndex, confirming: state.menuConfirming)
@@ -795,12 +846,16 @@ private struct OverlayRootView: View {
     }
 }
 
-/// 窗口选择器：横向卡片（App 图标 + 窗口标题），系统蓝描边高亮所选。
+/// 窗口选择器：横向卡片（窗口缩略图 + App 图标角标 + 窗口标题），系统蓝描边高亮所选。
+/// 缩略图未到/抓不到（最小化）时退回大图标。
 private struct WindowPickerView: View {
     let entries: [WindowSwitcher.PickerEntry]
     let selected: Int
     let currentAppOnly: Bool
+    let thumbnails: [CGWindowID: NSImage]
     let frontAppName: String?
+
+    private static let thumbSize = CGSize(width: 220, height: 138)
 
     var body: some View {
         VStack(spacing: 12) {
@@ -849,7 +904,7 @@ private struct WindowPickerView: View {
             }
         }
         .padding(Spacing.sheetPadding)
-        .frame(maxWidth: 1000)
+        .frame(maxWidth: 1240)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Radius.overlay))
         .overlay(RoundedRectangle(cornerRadius: Radius.overlay)
             .stroke(Color(nsColor: .separatorColor), lineWidth: 1))
@@ -858,13 +913,29 @@ private struct WindowPickerView: View {
 
     private func card(_ entry: WindowSwitcher.PickerEntry, isSelected: Bool) -> some View {
         VStack(spacing: 8) {
-            appIcon(entry.bundleID)
-                .frame(width: 60, height: 60)
+            ZStack(alignment: .bottomTrailing) {
+                if let thumb = thumbnails[entry.window.windowID] {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: Self.thumbSize.width, height: Self.thumbSize.height)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5))
+                    appIcon(entry.bundleID)
+                        .frame(width: 28, height: 28)
+                        .offset(x: 4, y: 4)
+                } else {
+                    appIcon(entry.bundleID)
+                        .frame(width: 60, height: 60)
+                        .frame(width: Self.thumbSize.width, height: Self.thumbSize.height)
+                }
+            }
             Text(entry.window.title.isEmpty ? entry.appName : entry.window.title)
                 .font(.callout)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
-                .frame(width: 156)
+                .frame(width: Self.thumbSize.width)
             Text(entry.appName)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -993,36 +1064,7 @@ struct AppWheelView: View {
                 }
                 .padding(.vertical, 30)
             } else {
-                ZStack {
-                    // 圆环底
-                    Circle()
-                        .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                        .frame(width: radius * 2, height: radius * 2)
-                    // 中心：选中 App 名 + 取消待定态（Steam radial 规范：中心=取消区）
-                    VStack(spacing: 3) {
-                        Text(apps.indices.contains(selected) ? apps[selected].name : "")
-                            .font(.title3.weight(.semibold))
-                            .lineLimit(1)
-                            .frame(maxWidth: radius * 1.3)
-                        Text(selected == 0 ? "当前前台" : "最近使用")
-                            .font(.callout).foregroundStyle(.secondary)
-                        HStack(spacing: 3) {
-                            Image(systemName: "xmark.circle.fill")
-                            Text("返回取消")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 3)
-                    }
-                    // 图标沿圆环（从正上方起顺时针均布）
-                    ForEach(Array(apps.enumerated()), id: \.offset) { index, entry in
-                        let angle = Double(index) / Double(apps.count) * 2 * .pi - .pi / 2
-                        icon(entry, isSelected: index == selected)
-                            .offset(x: radius * CGFloat(cos(angle)),
-                                    y: radius * CGFloat(sin(angle)))
-                    }
-                }
-                .frame(width: radius * 2 + 104, height: radius * 2 + 104)
+                wheel
             }
             Text("3 秒无操作自动关闭")
                 .font(.callout).foregroundStyle(.secondary)
@@ -1034,8 +1076,56 @@ struct AppWheelView: View {
         .shadow(radius: 24, y: 8)
     }
 
-    @ViewBuilder
-    private func icon(_ entry: Entry, isSelected: Bool) -> some View {
+    private var wheel: some View {
+        ZStack {
+            Circle()
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                .frame(width: radius * 2, height: radius * 2)
+            wheelCenter
+            wheelIcons
+        }
+        .frame(width: radius * 2 + 104, height: radius * 2 + 104)
+    }
+
+    private var wheelIcons: some View {
+        ForEach(apps.indices, id: \.self) { index in
+            let angle = Double(index) / Double(apps.count) * 2 * .pi - .pi / 2
+            WheelIcon(
+                entry: apps[index],
+                isSelected: index == selected,
+                x: radius * CGFloat(cos(angle)),
+                y: radius * CGFloat(sin(angle))
+            )
+        }
+    }
+
+    private var wheelCenter: some View {
+        VStack(spacing: 3) {
+            Text(apps.indices.contains(selected) ? apps[selected].name : "")
+                .font(.title3.weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: radius * 1.3)
+            Text(selected == 0 ? "当前前台" : "最近使用")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 3) {
+                Image(systemName: "xmark.circle.fill")
+                Text("返回取消")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.top, 3)
+        }
+    }
+
+}
+
+private struct WheelIcon: View {
+    let entry: AppWheelView.Entry
+    let isSelected: Bool
+    let x: CGFloat
+    let y: CGFloat
+
+    var body: some View {
         VStack(spacing: 4) {
             Group {
                 if let bundleID = entry.bundleID,
@@ -1054,6 +1144,7 @@ struct AppWheelView: View {
                 .padding(-7))
         }
         .animation(Motion.select, value: isSelected)
+        .offset(x: x, y: y)
     }
 }
 

@@ -193,6 +193,44 @@ enum SelfTest {
             expect(out.count == 3 && out.last == 32767, "增益放大 clamp")
         }
 
+        // 固件 2671 真机回归：这些字节来自同 VID/PID 遥控器的 GATT 抓包。
+        // 测试直接调用 ATVVBridge 运行时采用的纯协议入口，锁住写入属性和字段偏移。
+        do {
+            expect(ATVVBridge.preferredWriteType(for: [.writeWithoutResponse]) == .withoutResponse,
+                   "ATVV TX 遵循 writeWithoutResponse 特征属性")
+            expect(ATVVBridge.preferredWriteType(for: [.write]) == .withResponse,
+                   "ATVV TX 保留 write-with-response 回退")
+
+            let caps2671: [UInt8] = [0x0B, 0x01, 0x00, 0x02, 0x00, 0x00, 0x78, 0x00, 0x00]
+            let parsed2671 = ATVVBridge.parseCapabilities(caps2671)
+            expect(parsed2671?.version == 0x0100
+                   && parsed2671?.codecMask == 0x02
+                   && parsed2671?.frameSize == 120,
+                   "固件 2671 能力帧识别 16kHz/120B", "\(String(describing: parsed2671))")
+
+            let capsV10: [UInt8] = [0x0B, 0x01, 0x00, 0x02, 0x03, 0x00, 0x78]
+            expect(ATVVBridge.parseCapabilities(capsV10)?.codecMask == 0x02,
+                   "ATVV v1 codec 字段只读 byte[3]")
+
+            let capsLegacy: [UInt8] = [0x0B, 0x00, 0x01, 0x00, 0x02, 0x00, 0x78]
+            expect(ATVVBridge.parseCapabilities(capsLegacy)?.codecMask == 0x02,
+                   "旧版 CAPS codec 低字节布局仍兼容")
+
+            let streamStart: [UInt8] = [0x04, 0x03, 0x02, 0x7A]
+            expect(ATVVBridge.parseStreamSessionID(streamStart) == 0x7A,
+                   "AUDIO_START stream ID 读取 byte[3]")
+
+            let syncFrame: [UInt8] = [0x0A, 0x02, 0x00, 0x05, 0x12, 0x34, 0x21]
+            let sync = ATVVBridge.parseSync(syncFrame)
+            expect(sync?.predictor == Int16(0x1234) && sync?.stepIndex == 0x21,
+                   "AUDIO_SYNC predictor/step 读取 byte[4...6]")
+
+            expect(ATVVBridge.microphoneOpenCommand(version: 0x0100, codec: 0x02)
+                   == [0x0C, 0x00], "ATVV v1 MIC_OPEN 布局")
+            expect(ATVVBridge.microphoneCloseCommand(version: 0x0100, sessionID: 0x7A)
+                   == [0x0D, 0x7A], "ATVV v1 MIC_CLOSE 使用单字节 stream ID")
+        }
+
         // M2 模块自测
         expect(MappingEngine.selfCheck(), "MappingEngine 状态机自测")
         expect(MappingEngine.tapRouteSelfCheck(), "M3 方向键分流快照/判定自测")
@@ -322,7 +360,42 @@ enum SelfTest {
             expect(WindowSwitcher.pickGlobalTarget(wins)?.windowID == 33, "全局切换有标题优先")
             expect(WindowSwitcher.pickGlobalTarget([wins[0], wins[1]])?.windowID == 22, "全局切换无标题兜底")
             expect(WindowSwitcher.pickGlobalTarget([wins[0]]) == nil, "单窗口不切换")
+            // MRU 排序：栈内按栈序，栈外保持 z 序接尾
+            let ordered = WindowSwitcher.orderByMRU(wins, mru: [33, 99, 11]).map(\.windowID)
+            expect(ordered == [33, 11, 22], "WindowSwitcher MRU 排序")
+            expect(WindowSwitcher.orderByMRU(wins, mru: []).map(\.windowID) == [11, 22, 33], "无 MRU 保持 z 序")
         }
+        do {
+            // 幽灵过滤：Ghostty 一窗三标签实测——可见 5271 在 AX 里；隐藏 584/4063/2987 里 4063 与 2987 同名，
+            // 标签栏里该标题只有一个 → 只放行一个；无对应标签的隐藏窗口全部丢弃。
+            typealias W = WindowSwitcher.WindowInfo
+            let wins = [W(pid: 1, windowID: 5271, title: "B"), W(pid: 1, windowID: 4063, title: "C"),
+                        W(pid: 1, windowID: 2987, title: "C"), W(pid: 1, windowID: 584, title: "A"),
+                        W(pid: 1, windowID: 999, title: "zombie")]
+            let kept = WindowSwitcher.filterHiddenByTabs(wins, axWindowIDs: [5271], tabTitles: ["A", "B", "C"])
+                .map(\.windowID)
+            expect(kept == [5271, 4063, 584], "隐藏标签页按标签配额放行、幽灵窗口丢弃")
+            // 可见窗口自身的标题也占配额：标签 B 已被可见 5271 占用，隐藏的同名 B 不放行
+            let dup = WindowSwitcher.filterHiddenByTabs([wins[0], W(pid: 1, windowID: 7, title: "B")],
+                                                        axWindowIDs: [5271], tabTitles: ["B"]).map(\.windowID)
+            expect(dup == [5271], "可见窗口占用同名标签配额")
+        }
+        expect(SkyLightFocus.available, "SkyLight 置前符号可解析（缺失时其他 Space 窗口无法切换）")
+        expect(WindowMRU.selfCheck(), "WindowMRU 压栈/清理自测")
+        do {
+            // 分组：MRU 序 [G1, Chrome, G2, G3, Feishu] → 同 App 紧挨：[G1, G2, G3, Chrome, Feishu]；
+            // 默认选中仍是 MRU 第二个（Chrome，下标 3），一按 OK 回切
+            typealias W = WindowSwitcher.WindowInfo
+            let mru = [W(pid: 1, windowID: 11, title: "G1"), W(pid: 2, windowID: 21, title: "Chrome"),
+                       W(pid: 1, windowID: 12, title: "G2"), W(pid: 1, windowID: 13, title: "G3"),
+                       W(pid: 3, windowID: 31, title: "Feishu")]
+            let grouped = WindowSwitcher.groupByApp(mru)
+            expect(grouped.map(\.windowID) == [11, 12, 13, 21, 31], "选择器同 App 窗口分组、App 按最近使用排")
+            expect(WindowSwitcher.defaultSelection(grouped: grouped, mruOrdered: mru) == 3, "默认选中=上一个用过的窗口")
+            expect(WindowSwitcher.defaultSelection(grouped: [mru[0]], mruOrdered: [mru[0]]) == 0, "单窗口默认 0")
+            expect(WindowSwitcher.defaultSelection(grouped: grouped, mruOrdered: [mru[0]]) == 1, "无 MRU 信息退回 1")
+        }
+        expect(WindowThumbnailCache.selfCheck(), "缩略图新鲜度/尺寸自测")
 
         // Presets-1. 所有预设的每个 KeyBinding 能被 JSONEncoder/Decoder 无损往返
         do {
@@ -513,7 +586,7 @@ enum SelfTest {
         do {
             let good = KeyRemapper.expectedMappingPairs
             expect(KeyRemapper.mappingSatisfied(good), "映射在位：完整正确表 → true")
-            expect(KeyRemapper.mappingSatisfied(good + [(0x700000000 + 0x999, 0x700000000 + 0x998)]),
+            expect(KeyRemapper.mappingSatisfied(good + [((0x700000000 as UInt64) + 0x999, (0x700000000 as UInt64) + 0x998)]),
                    "映射在位：额外第三方条目不影响判定")
             expect(!KeyRemapper.mappingSatisfied(Array(good.dropFirst())),
                    "映射在位：缺一条 → false")
@@ -880,6 +953,23 @@ enum SelfTest {
             let rows = OverlayCenter.controlModeRows(config: cfg, profile: "global")
             expect(rows.count >= 5 && rows.last?.1 == "退出控制模式",
                    "控制模式 HUD 键位表数据源")
+
+            // 飞书能进控制模式：TV base 槽不被 per-app 覆盖，且该 App 有自己的层2 键位。
+            let larkRows = OverlayCenter.controlModeRows(config: cfg, profile: "com.electron.lark")
+            expect(cfg.profiles["com.electron.lark"]?["tv"]?.tap == nil
+                   && cfg.profiles["global"]?["tv"]?.tap == .layerToggle(2)
+                   && larkRows.contains { $0.1.contains("⌥") && $0.1.contains("⇧") },
+                   "飞书 TV 仍进控制模式，且 HUD 列出飞书静音")
+
+            // profile 切换提示条：飞书列 OK，未覆盖基础态的 App 不打扰。
+            // 端到端：默认配置下切到飞书，按一次 OK 必须真的发出 ⌘Return（用户实际场景）。
+            expect(MappingEngine.baseOverrideSelfCheck(), "飞书 OK 短按端到端产出 ⌘Return")
+
+            let larkHints = HintBarCatalog.hints(forBaseProfile: "com.electron.lark", config: cfg)
+            expect(larkHints.count == 1 && larkHints[0].keys == [.ok]
+                   && larkHints[0].text.contains("⌘")
+                   && HintBarCatalog.hints(forBaseProfile: "us.zoom.xos", config: cfg).isEmpty,
+                   "profile 切换提示条：飞书提示 OK=⌘Return，Zoom 无基础覆盖不提示")
         }
 
         // v2-6. v3→当前版本迁移：心智模型 v2 + Home 单按调度中心。
@@ -931,10 +1021,33 @@ enum SelfTest {
             old.profiles["global"]?["home"]?.tap = .system("show_desktop")
             old.profiles["global"]?["home"]?.double = .system("mission_control")
             let cfg = migrateConfigIfNeeded(old)
-            expect(cfg.version == 7
+            expect(cfg.version == MappingConfig.currentVersion
                    && cfg.profiles["global"]?["home"]?.tap == .system("mission_control")
                    && cfg.profiles["global"]?["home"]?.double == nil,
                    "v6→v7 Home 单按调度中心且无双击等待")
+        }
+
+        // v2-9. v7→v8：飞书 TV 键归还控制模式，静音搬进控制模式菜单；用户改过的不动。
+        do {
+            let mute = Action.keyStroke(key: "d", mods: ["left_option", "left_shift"])
+            var old = defaultConfig()
+            old.version = 7
+            old.profiles["com.electron.lark"] = ["tv": KeyBinding(tap: mute)]
+            let cfg = migrateConfigIfNeeded(old)
+            let lark = cfg.profiles["com.electron.lark"]
+            expect(cfg.version == MappingConfig.currentVersion
+                   && lark?["tv"]?.tap == nil
+                   && lark?["menu"]?.layers?["2"] == mute
+                   && lark?["ok"]?.tap == .keyStroke(key: "return", mods: ["left_cmd"]),
+                   "v7→v8 飞书 TV 归还控制模式、静音搬到控制模式菜单、OK=⌘Enter")
+
+            // 用户把 TV 改成了别的动作 → 迁移不得回收（只认老预设原值）。
+            var custom = defaultConfig()
+            custom.version = 7
+            custom.profiles["com.electron.lark"] = ["tv": KeyBinding(tap: .focusInput)]
+            let kept = migrateConfigIfNeeded(custom)
+            expect(kept.profiles["com.electron.lark"]?["tv"]?.tap == .focusInput,
+                   "v7→v8 用户自改的飞书 TV 绑定不被迁移覆盖")
         }
 
         // v2-7. v5→v6：只清理内置支持 App 的 Home/菜单基础槽，并搬入层2。
@@ -1117,8 +1230,12 @@ enum SelfTest {
                    && Presets.chatGPT.bundleID == "com.openai.chat"
                    && Presets.chatGPT.bindings["menu"]?.layers?["2"] == .keyStroke(key: "k", mods: ["left_cmd"]),
                    "ChatGPT 桌面预设（控制模式菜单=Cmd+K）")
-            expect(Presets.feishu.bindings["tv"]?.tap == .keyStroke(key: "d", mods: ["left_option", "left_shift"]),
-                   "飞书静音=Option+Shift+D（官方 Alt+Shift+D）")
+            expect(Presets.feishu.bundleID == "com.electron.lark"
+                   && Presets.feishu.bindings["menu"]?.layers?["2"]
+                       == .keyStroke(key: "d", mods: ["left_option", "left_shift"])
+                   && Presets.feishu.bindings["tv"] == nil
+                   && Presets.feishu.bindings["ok"]?.tap == .keyStroke(key: "return", mods: ["left_cmd"]),
+                   "飞书：OK=⌘Enter 发送、静音进控制模式菜单、TV 归还控制模式")
             expect(Presets.weChat.bindings["menu"]?.layers?["2"] != nil
                    && Presets.weChat.bindings["menu"]?.tap == nil,
                    "微信控制模式菜单=文件传输助手宏且不占菜单 base 槽")

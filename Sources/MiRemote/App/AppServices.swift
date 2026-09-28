@@ -151,6 +151,29 @@ func migrateConfigIfNeeded(_ input: MappingConfig) -> MappingConfig {
         cfg.profiles["global"] = g
         cfg.version = 7
     }
+    if cfg.version < 8 {
+        // v8：飞书聊天与会议是同一个 App，旧「飞书会议」预设把 tv.tap 占成静音，
+        // 槽级覆盖直接盖掉 global 的「TV=进/出 App 控制模式」——结果是飞书里
+        // 按 TV 只发静音、进不了控制模式，连带控制模式 HUD/提示条也永远不出现。
+        // 这里把 TV 归还给控制模式，静音搬进控制模式的菜单键。
+        // 只回收「值仍等于老预设」的那一条，用户改成别的一律不动。
+        let bundle = "com.electron.lark"
+        let legacyMute = Action.keyStroke(key: "d", mods: ["left_option", "left_shift"])
+        if var profile = cfg.profiles[bundle], profile["tv"]?.tap == legacyMute {
+            var tv = profile["tv"] ?? KeyBinding()
+            tv.tap = nil
+            profile["tv"] = tv
+            var menu = profile["menu"] ?? KeyBinding()
+            var layers = menu.layers ?? [:]
+            if layers["2"] == nil { layers["2"] = legacyMute }   // 用户已占用则不动
+            menu.layers = layers
+            profile["menu"] = menu
+            cfg.profiles[bundle] = profile
+        }
+        // 合并后的飞书预设按 slot 级补齐（force=false，不覆盖用户已设的槽位）。
+        Presets.apply(Presets.feishu, to: &cfg)
+        cfg.version = 8
+    }
     return cfg
 }
 
@@ -474,6 +497,8 @@ final class KeyMapperApp: HIDEngineDelegate, MappingEngineDelegate {
     /// 主线程维护（NSWorkspace 通知在主线程投递）；App 轮盘 UI 直接读，
     /// `app_mru_back` 动作经主线程走 activateMRUBack()。
     private(set) var mruExternalApplications: [NSRunningApplication] = []
+    /// 窗口级 MRU（选择器排序 / 全局窗口切换用），主线程维护。
+    let windowMRU = WindowMRU()
     private static let mruCapacity = 5   // App 轮盘容量（五大 App 目标，DESIGN §3.1b）
 
     /// MRU 压栈纯逻辑（自测覆盖）：去重后插到栈顶，截断到 cap。
@@ -525,6 +550,12 @@ final class KeyMapperApp: HIDEngineDelegate, MappingEngineDelegate {
             engine.setActiveProfile(front.bundleIdentifier)
             onActiveApplication?(front.bundleIdentifier)
         }
+        WindowSwitcher.mruProvider = { [weak self] in self?.windowMRU.snapshot() ?? [] }
+        if Thread.isMainThread {
+            windowMRU.start()
+        } else {
+            DispatchQueue.main.async { [windowMRU] in windowMRU.start() }
+        }
         // 前台 app 变化 → 自动切 profile。忽略本进程（设置窗口拿到前台不改 profile）。
         activateObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { [weak self] note in
@@ -533,6 +564,7 @@ final class KeyMapperApp: HIDEngineDelegate, MappingEngineDelegate {
                   app.processIdentifier != myPid else { return }
             self.lastExternalApplication = app
             self.pushMRU(app)
+            self.windowMRU.noteFocusedWindow(of: app)
             self.engine.setActiveProfile(app.bundleIdentifier)
             self.onActiveApplication?(app.bundleIdentifier)
         }
@@ -544,6 +576,8 @@ final class KeyMapperApp: HIDEngineDelegate, MappingEngineDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(activateObserver)
         }
         activateObserver = nil
+        windowMRU.stop()
+        WindowSwitcher.mruProvider = nil
     }
 
     deinit { invalidate() }
